@@ -1,0 +1,10 @@
+[package]
+name = "desheor-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Continuous-time patient simulation, resource queues and paired PSA"
+repository = "https://github.com/deluair/desheor-rs"
+
+[dependencies]
+rayon = "1.12"

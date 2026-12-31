@@ -1,0 +1,14 @@
+[package]
+name = "desheor-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+default-run = "desheor"
+
+[[bin]]
+name = "desheor"
+path = "src/main.rs"
+
+[dependencies]
+desheor-core = { path = "../desheor-core" }
