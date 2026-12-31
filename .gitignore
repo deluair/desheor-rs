@@ -7,3 +7,6 @@
 *.DONE
 target/
 __pycache__/
+
+*.log
+*.dta

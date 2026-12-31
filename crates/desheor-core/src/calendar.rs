@@ -34,6 +34,11 @@ impl Calendar {
         }
         a[i] = x;
     }
+    pub fn precedes_entry(&self) -> bool {
+        self.0
+            .first()
+            .is_some_and(|x| x.time == 0. && x.priority < 0)
+    }
     pub fn pop(&mut self) -> Option<Item> {
         let a = &mut self.0;
         let first = *a.first()?;

@@ -1,6 +1,47 @@
 # desheor-rs
 
-Continuous-time patient microsimulation and discrete event simulation for health economics. The Rust library supports history-dependent treatment decisions, competing risks, finite-capacity services and paired probabilistic sensitivity analysis (PSA). Rayon is the only direct runtime dependency.
+Continuous-time patient microsimulation and discrete event simulation for health economics. The Rust library supports history-dependent treatment decisions, competing risks, finite-capacity services and paired probabilistic sensitivity analysis (PSA).
+
+## Hospital capacity study
+
+The [FY2024 CMS extract](data/MANIFEST.md) contains one report per selected hospital. Days per discharge divides the sum of inpatient days by total discharges.
+
+<!-- observed -->
+| Cohort | Reports | Beds | Discharges | Inpatient days | Days per discharge |
+|---|---:|---:|---:|---:|---:|
+| Full extract | 2,977 | 617,104 | 30,656,401 | 154,237,121 | 5.031156 |
+| Wisconsin | 65 | 9,432 | 446,906 | 2,197,715 | 4.917622 |
+<!-- /observed -->
+
+Run the paired bed-capacity model on Wisconsin, then fit a descriptive model on the full extract.
+
+```sh
+cargo run --release --bin desheor -- capacity data/cms_hcris_fy2024_sth.csv WI 4 42 0.1 0.03
+cargo run --release --bin desheor -- fit data/cms_hcris_fy2024_sth.csv crv1
+```
+
+`capacity FILE STATE|ALL DRAWS SEED LOS_HALF_WIDTH ANNUAL_FORCE` returns one row per draw and arm. The study uses four draws for reproducible timing. Each draw simulates 446,906 arrivals, one per reported Wisconsin discharge. An arrival takes the next available bed at its own hospital. Both arms share the same arrivals and service durations. The second arm adds one bed at every hospital.
+
+<!-- capacity -->
+| Simulated capacity | Mean wait (minutes) | Delayed (%) | Discounted cost proxy (USD) | Discounted bed-days |
+|---|---:|---:|---:|---:|
+| Reported beds | 20.4136 | 1.4376 | 15,864.8036 | 4.945518 |
+| One extra per site | 11.4994 | 1.2109 | 15,864.8084 | 4.945520 |
+<!-- /capacity -->
+
+These are **simulated means per admission** across the four draws. The model starts empty and drains all queues. Interarrival and service times are independent exponentials with means of 365 / discharges and inpatient days / discharges, in days. One common multiplier per draw scales mean stays uniformly over [0.9, 1.1]. The 365-day exposure, uncertainty range and annual continuous discount force of 0.03 are scenario assumptions.
+
+The daily cost proxy allocates total costs in proportion to inpatient charges, then divides by inpatient days. Earlier service increases the present value of an otherwise identical stay. The model excludes staffing, the cost of adding beds, patient outcomes and demand changes. These reports cannot identify actual waits or the cost-effectiveness of extra capacity. The four draws do not support uncertainty intervals.
+
+### Input and calibration
+
+Use headered CSV or a `.json` array of objects with the [manifest fields](data/MANIFEST.md). Only `provider_ccn` is optional. Missing fields in JSON, nulls, blanks, dots, NA, N/A and NaN strings cause complete-case exclusion, reported on stderr. Use JSON null for missing numbers. The loader rejects duplicate report IDs, infinities, nonpositive denominators and fractional bed or discharge counts.
+
+`fit FILE METHOD` regresses log days per discharge on an intercept, log beds and log discharges. On the full extract the log-bed coefficient is **0.319775** (state-clustered CRV1 SE **0.023748**), conditional on discharge volume. Hospital case mix and reporting periods can differ. The coefficient describes association.
+
+- `classical`, `hc0` through `hc3` and state-clustered `crv1` through `crv3` use the retained SVD space. CRV1 applies the group and residual degrees-of-freedom corrections. CRV2 uses the inverse square root of each residual-maker block. CRV3 uses its inverse with the (G − 1) / G factor.
+- `hac:L` uses Bartlett weights through lag L in input order. Use it only with meaningfully ordered observations. `bootstrap:B` resamples B sets of report rows with replacement using seed 42. This pairs bootstrap assumes independent rows.
+- Rank uses the largest singular value × max(rows, columns) × machine epsilon. The fit reports retained condition number, maximum leverage and residual SD. A deficient design yields a minimum-norm solution. Individual aliased effects are unidentified. Singular leverage corrections and bootstrap draws that lose rank return errors.
 
 ## Run a treatment sequence
 
@@ -46,30 +87,32 @@ For shared resources, run `cargo run --release --example capacity`. The [infusio
 
 ## Numerical and scheduling contracts
 
-- For positive cause-specific hazards, `Key::race` selects the minimum of −ln(Uᵢ)/λᵢ. Zero disables a cause. For other survival laws, transform an open-interval uniform and schedule the resulting delay. Recompute conditional residual lifetimes explicitly when updating nonmemoryless clocks.
+- For positive cause-specific hazards, `Key::race` selects the minimum of −ln(Uᵢ)/λᵢ. Zero disables a cause. `Key::piecewise_race` keeps one threshold per cause across successive intervals of given duration, censoring at the end of the last interval. For other survival laws, transform an open-interval uniform and schedule the resulting delay. Recompute conditional residual lifetimes explicitly when updating nonmemoryless clocks.
 - Over duration Δ starting at t, a rate v earns v exp(−rt) [−expm1(−rΔ)]/r, with limit vΔ at r = 0. A point reward earns v exp(−rt). Costs and QALYs can use separate nonnegative forces.
 - A four-way heap orders events by time, lower numeric priority, then insertion order. System priority is zero. The DES processes the horizon inclusively and accrues unfinished waiting and service through censoring. Each patient may hold or await one unit at a time. Queues are FIFO. The event budget includes invalidated entries.
-- `psa` returns one array of arm means per parameter draw. SplitMix64 mixing derives keys by draw, stream, patient, line and cause. Keep addresses aligned across arms for common random numbers. Fixed 1,024-patient blocks merge in index order. `paired_psa` can reuse patient-level work across arms. `population_psa` parallelizes independent draws while preserving within-population interactions.
+- `psa` returns one array of arm means per parameter draw. SplitMix64 mixing derives keys by draw, stream, patient, line and cause. Keep addresses aligned across arms for common random numbers. `indexed_psa` also passes the patient index for empirical covariates. Fixed 1,024-patient blocks merge in index order. `paired_psa` can reuse patient-level work across arms. `population_psa` parallelizes independent draws while preserving within-population interactions.
+- `net_benefit` computes incremental net monetary benefit for arm 1 relative to arm 0, its Monte Carlo standard error across independent draws, the fraction strictly positive and paired versus independent-arm variance estimates. Pairing can change variance in either direction.
 
 ## Measured performance
 
-[Raw samples, checksums and toolchain](benchmarks/results.json) on Apple M4, macOS arm64, rustc 1.101.0, Apple Clang 21.0.0, NumPy 1.26.4 and SciPy 1.11.1. Each median covers nine in-process runs after one warmup. The workload is 16 mortality draws × 32,768 patients × two arms, or 1,048,576 patient paths with up to three lines over ten years.
+[Samples, hardware, versions, calibration errors and unrounded outputs](benchmarks/results.json) from the same Apple M5 Max host. Each median covers seven in-process runs after one warmup. The ratios divide each row’s time by the indicated Rust time. A value above one favors Rust.
 
-| Implementation | Median ms | Time divided by 8-thread Rust time |
-|---|---:|---:|
-| NumPy / SciPy | 63.247 | 8.91× |
-| Clang -O3, one thread | 53.113 | 7.48× |
-| Rust, one Rayon worker | 38.566 | 5.43× |
-| Rust, eight Rayon workers | 7.102 | 1.00× |
+<!-- timings -->
+| Implementation | Workers | Median ms | Time / serial Rust | Time / parallel Rust | Max absolute error vs Rust |
+|---|---:|---:|---:|---:|---:|
+| Python NumPy + heapq | 1 | 718.649 | 21.104× | 146.048× | 2.082e-17 |
+| Clang C | 1 | 35.676 | 1.048× | 7.250× | 0 |
+| Rust Rayon | 1 | 34.052 | 1.000× | 6.920× | 0 |
+| Clang C | 8 | 5.129 | 0.151× | 1.042× | 0 |
+| Rust Rayon | 8 | 4.921 | 0.145× | 1.000× | 0 |
+<!-- /timings -->
 
-Rust evaluates fixed sequences in lockstep with `Strategies`, reusing exponential variates across arms. The [C](benchmarks/reference.c) and [vectorized Python](benchmarks/check.py) references regenerate identical variates per arm. The single-worker ratio against C was 1.38×. Timings include random draws, discounting and aggregation. They exclude compilation, process startup and output. These results apply to independent patients. Shared-resource DES throughput depends on event density and queue behavior.
+Each run evaluates 3,575,248 admission paths across two capacities and four draws. Timings include random draws, queueing, discounting and reduction. Parsing, startup, pool creation and serialization are outside the timers. The [C reference](benchmarks/reference.c) uses Clang `-O3 -mcpu=native -ffp-contract=off` and pthreads. Rust uses native CPU targeting, release optimization level 3, fat LTO and one codegen unit. Both process blocks of 128 pairs of uniforms and share service schedules until the first delay. The [Python reference](benchmarks/check.py) generates NumPy arrays and uses independent binary heaps for both arms. All engines reuse the same random variates.
 
-Checksums sum draw means by arm, then round costs × 10⁵ and QALYs × 10⁹ to integers. Every run must match all four integers exactly. This allows small differences between floating-point math libraries.
+The gate compares every unrounded draw, arm and metric against an absolute tolerance of 1e-10. Both native implementations must also reproduce their serial results exactly across worker counts. Rscript was unavailable on the measurement host. These are comparisons of implementations of the bed queue, with no timing claim for commercial products, general DES callbacks or treatment sequences.
 
-## Verification and scope
+## Local verification
 
-Run `scripts/verify.sh` with Rust 2024 edition support, rustfmt, Clippy, Clang, Python 3, NumPy and SciPy. It checks for hosted workflow files, formats in check mode, lints, tests, builds and regenerates the benchmark record locally. See the [codebase ledger](docs/CODEBASE_LEDGER.md).
-
-The independent patient kernels allocate no memory per lifetime. The DES reserves storage for the initial population and grows its calendar when necessary. Invalidated items remain until popped. Models supply their own parameters, distributions, policy logic and validation. The CLI handles fixed sequences only. The library does not estimate hazards from clinical data or establish clinical validity.
+Run `./scripts/verify.sh` with Rust 2024 edition support, rustfmt, Clippy, Clang, Python 3.11+, NumPy, SciPy and statsmodels. Set `PYTHON` to select an interpreter. Verification checks tracked files, builds and runs release tests and the capacity example, reruns the benchmarks and checks the saved tables. Use `./scripts/verify.sh --record` to replace the measurement record and regenerate all three tables. See the [codebase ledger](docs/CODEBASE_LEDGER.md).
 
 MIT licensed.

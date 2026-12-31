@@ -25,6 +25,11 @@ pub struct Usage {
     pub completed: usize,
     pub busy_time: f64,
     pub peak_queue: usize,
+    pub wait_time: f64,
+    pub withdrawn: usize,
+    pub interrupted: usize,
+    pub waiting_at_horizon: usize,
+    pub busy_at_horizon: usize,
 }
 pub struct Report<T> {
     pub patients: Vec<Patient<T>>,
@@ -44,6 +49,7 @@ struct Slot {
     next: Option<usize>,
     resource: Option<usize>,
     active: bool,
+    started: bool,
     since: f64,
     duration: f64,
     token: u64,
@@ -177,10 +183,12 @@ impl World {
         self.unlink(id, r);
         let pool = &mut self.pools[r];
         pool.busy += 1;
-        pool.stats.starts += 1;
+
         let s = &mut self.slots[id];
         people[id].wait += t - s.since;
+        pool.stats.wait_time += t - s.since;
         s.active = true;
+        s.started = false;
         s.since = t;
         self.agenda.put(id, t, Event::Start(r), 0, s.token)?;
         self.agenda
@@ -200,6 +208,8 @@ impl World {
             self.grant(r, t, people)
         } else {
             people[id].wait += t - s.since;
+            self.pools[r].stats.wait_time += t - s.since;
+            self.pools[r].stats.withdrawn += 1;
             self.unlink(id, r);
             Ok(())
         }
@@ -212,6 +222,15 @@ impl World {
         people: &mut [Patient<T>],
     ) -> Result<(), Error> {
         if action.stop || action.cancel {
+            if let Some(r) = self.slots[id].resource
+                && self.slots[id].active
+            {
+                if self.slots[id].started {
+                    self.pools[r].stats.interrupted += 1;
+                } else {
+                    self.pools[r].stats.withdrawn += 1;
+                }
+            }
             self.release(id, t, people)?
         }
         if action.stop {
@@ -291,11 +310,25 @@ where
             horizon,
         },
     };
-    for id in 0..n {
-        w.agenda.put(id, 0., Event::Enter, 0, 0)?;
-    }
+    // Entries precede all later insertions at (0, 0), but not urgent callbacks.
+    let mut entering = 0;
     let mut left = limit;
-    while let Some(x) = w.agenda.heap.pop() {
+    loop {
+        let x = if entering < n && !w.agenda.heap.precedes_entry() {
+            entering += 1;
+            Item {
+                patient: entering - 1,
+                time: 0.,
+                event: Event::Enter,
+                priority: 0,
+                epoch: 0,
+                seq: 0,
+            }
+        } else if let Some(x) = w.agenda.heap.pop() {
+            x
+        } else {
+            break;
+        };
         left = left.checked_sub(1).ok_or(Error::EventLimit)?;
         let id = x.patient;
         let s = &w.slots[id];
@@ -305,6 +338,10 @@ where
         match x.event {
             Event::Clinical(_) if s.epoch != x.epoch => continue,
             Event::Start(_) | Event::Finish(_) if s.token != x.epoch => continue,
+            Event::Start(r) => {
+                w.pools[r].stats.starts += 1;
+                w.slots[id].started = true;
+            }
             Event::Finish(r) => {
                 w.pools[r].stats.completed += 1;
                 w.release(id, x.time, &mut people)?;
@@ -336,11 +373,20 @@ where
         p.value.checked()?;
         if let Some(r) = s.resource {
             if s.active {
+                w.pools[r].stats.busy_at_horizon += 1;
                 w.pools[r].stats.busy_time += horizon - s.since
             } else {
+                w.pools[r].stats.waiting_at_horizon += 1;
+                w.pools[r].stats.wait_time += horizon - s.since;
                 p.wait += horizon - s.since
             }
         }
+    }
+    if w.pools
+        .iter()
+        .any(|p| !p.stats.busy_time.is_finite() || !p.stats.wait_time.is_finite())
+    {
+        return Err(Error::Overflow);
     }
     Ok(Report {
         patients: people,

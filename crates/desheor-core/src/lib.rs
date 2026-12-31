@@ -1,6 +1,8 @@
-//! Continuous-time health economic simulation. All times and rates use years.
+//! Continuous-time health economic simulation. Times use years except for hospital queues in days.
 mod calendar;
 mod des;
+pub mod hospital;
+pub mod inference;
 mod psa;
 pub use des::*;
 pub use psa::*;
@@ -60,7 +62,11 @@ impl Discount {
             dt
         } else {
             let x = r * dt;
-            let span = if x == 0. { dt } else { -(-x).exp_m1() / r };
+            let span = if x < f64::EPSILON {
+                dt
+            } else {
+                -(-x).exp_m1() / r
+            };
             (-r * t).exp() * span
         }
     }
@@ -69,6 +75,10 @@ impl Discount {
     pub fn flow(self, start: f64, duration: f64, rates: Value) -> Result<Value, Error> {
         if !valid(start) || !valid(duration) {
             return Err(Error::InvalidInput);
+        }
+        if duration == 0. {
+            rates.checked()?;
+            return Ok(Value::default());
         }
         let c = Self::weight(self.cost, start, duration);
         let q = if self.qaly == self.cost {
@@ -119,7 +129,7 @@ impl Key {
         ((self.child(address).0 >> 12) as f64 + 0.5) * (1. / 4503599627370496.)
     }
     /// Independent cause-specific exponential clocks. Zero hazards are disabled.
-    /// Exact ties go to the lower index. No active clock gives None.
+    /// Exact ties go to the lower index. No finite arrival gives None.
     #[inline(always)]
     pub fn race(self, hazards: &[f64]) -> Result<Option<(usize, f64)>, Error> {
         let mut best = None;
@@ -129,9 +139,49 @@ impl Key {
             }
             if h > 0. {
                 let t = -self.uniform(i as u64).ln() / h;
-                if best.is_none_or(|(_, s)| t < s) {
+                if t.is_finite() && best.is_none_or(|(_, s)| t < s) {
                     best = Some((i, t))
                 }
+            }
+        }
+        Ok(best)
+    }
+
+    /// Competing piecewise-constant hazards. Each row gives duration and
+    /// cause rates. Retain the same exponential thresholds across intervals.
+    pub fn piecewise_race<const C: usize>(
+        self,
+        segments: &[(f64, [f64; C])],
+    ) -> Result<Option<(usize, f64)>, Error> {
+        if C == 0 {
+            return Err(Error::InvalidInput);
+        }
+        let mut remaining: [f64; C] = std::array::from_fn(|i| -self.uniform(i as u64).ln());
+        let mut elapsed = 0.;
+        let mut best = None;
+        for &(duration, rates) in segments {
+            if !valid(duration) || !rates.iter().all(|&h| valid(h)) {
+                return Err(Error::InvalidInput);
+            }
+            if best.is_none() && duration > 0. {
+                for (i, &h) in rates.iter().enumerate() {
+                    if h == 0. {
+                        continue;
+                    }
+                    let delay = remaining[i] / h;
+                    if delay <= duration {
+                        let t = elapsed + delay;
+                        if best.is_none_or(|(_, s)| t < s) {
+                            best = Some((i, t));
+                        }
+                    } else {
+                        remaining[i] = (-duration).mul_add(h, remaining[i]).max(0.);
+                    }
+                }
+            }
+            elapsed += duration;
+            if !elapsed.is_finite() {
+                return Err(Error::Overflow);
             }
         }
         Ok(best)
